@@ -9,7 +9,8 @@ const server = http.createServer((req, res) => {
 
 const wss = new WebSocket.Server({ server });
 const clients = new Map(); // ws -> { id, nick, cls, roomCode }
-const rooms = new Map();   // code -> { code, host, hostId, cls, private, pass, players: Set }
+const rooms = new Map();   // code -> { code, host, hostId, cls, rounds, private, pass, players: Set }
+const lobbyChat = [];      // últimos mensajes globales del lobby (máx. 50)
 
 const uid = () => 'p_' + Math.random().toString(36).slice(2, 9);
 
@@ -24,6 +25,7 @@ function publicRooms() {
     code: r.code,
     host: r.host,
     cls: r.cls,
+    rounds: r.rounds,
     private: !!r.private,
     count: r.players.size
   }));
@@ -38,6 +40,10 @@ function broadcastLobby() {
   for (const ws of clients.keys()) send(ws, msg);
 }
 
+function broadcastGlobal(payload) {
+  for (const ws of clients.keys()) send(ws, payload);
+}
+
 function cleanupRoom(code) {
   const r = rooms.get(code);
   if (!r) return;
@@ -48,10 +54,21 @@ function cleanupRoom(code) {
   rooms.delete(code);
 }
 
+function roomHostWs(room) {
+  for (const pws of room.players) {
+    const m = clients.get(pws);
+    if (m && m.id === room.hostId) return pws;
+  }
+  return [...room.players][0];
+}
+
 wss.on('connection', (ws) => {
   const id = uid();
   clients.set(ws, { id, nick: 'PLAYER', cls: 0, roomCode: null });
   send(ws, { type: 'welcome', id });
+  if (lobbyChat.length) {
+    send(ws, { type: 'lobby_chat_history', messages: lobbyChat });
+  }
   broadcastLobby();
 
   ws.on('message', (raw) => {
@@ -61,9 +78,23 @@ wss.on('connection', (ws) => {
     if (!meta) return;
 
     if (data.type === 'hello') {
-      meta.nick = String(data.nick || 'PLAYER').slice(0, 16);
+      meta.nick = String(data.nick || 'PLAYER').trim().slice(0, 16) || 'PLAYER';
       meta.cls = Number.isInteger(data.cls) ? data.cls : 0;
+      if (lobbyChat.length) {
+        send(ws, { type: 'lobby_chat_history', messages: lobbyChat });
+      }
       broadcastLobby();
+      return;
+    }
+
+    if (data.type === 'global_chat') {
+      const nick = String(data.nick || meta.nick || 'Jugador').trim().slice(0, 18) || 'Jugador';
+      const text = String(data.text || '').trim().slice(0, 120);
+      if (!text) return;
+      const msg = { type: 'global_chat', nick, text, ts: Date.now() };
+      lobbyChat.push(msg);
+      if (lobbyChat.length > 50) lobbyChat.shift();
+      broadcastGlobal(msg);
       return;
     }
 
@@ -74,11 +105,13 @@ wss.on('connection', (ws) => {
         const old = rooms.get(meta.roomCode);
         if (old) { old.players.delete(ws); if (old.players.size === 0) cleanupRoom(old.code); }
       }
+      const rounds = data.rounds === 'inf' ? 'inf' : (Number.isFinite(Number(data.rounds)) ? Number(data.rounds) : 3);
       const room = {
         code,
-        host: String(data.nick || meta.nick || 'HOST').slice(0, 16),
+        host: String(data.nick || meta.nick || 'HOST').trim().slice(0, 16) || 'HOST',
         hostId: meta.id,
         cls: Number.isInteger(data.cls) ? data.cls : 0,
+        rounds,
         private: !!data.private,
         pass: String(data.pass || ''),
         players: new Set([ws])
@@ -107,13 +140,14 @@ wss.on('connection', (ws) => {
       }
       room.players.add(ws);
       meta.roomCode = code;
-      const guestNick = String(data.nick || meta.nick || 'RIVAL').slice(0, 16);
+      const guestNick = String(data.nick || meta.nick || 'RIVAL').trim().slice(0, 16) || 'RIVAL';
       const guestCls = Number.isInteger(data.cls) ? data.cls : 0;
 
       for (const pws of room.players) {
         send(pws, {
           type: 'match_start',
           code,
+          rounds: room.rounds,
           hostNick: room.host,
           hostCls: room.cls,
           guestNick,
@@ -152,14 +186,6 @@ wss.on('connection', (ws) => {
     broadcastLobby();
   });
 });
-
-function roomHostWs(room) {
-  for (const pws of room.players) {
-    const m = clients.get(pws);
-    if (m && m.id === room.hostId) return pws;
-  }
-  return [...room.players][0];
-}
 
 server.listen(PORT, () => {
   console.log(`Simple PvP Arena WS Relay escuchando en ws://0.0.0.0:${PORT}`);
